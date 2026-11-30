@@ -36,15 +36,19 @@ const num = (v) => {
 // account-context the sign-in already uses carries them: quota {total, used,
 // remaining, exceeded} in the plan's credit unit, and plan {name, next_refresh
 // / next_due}. One window is one pool of credits; when the plan refreshes, that
-// time is the window's reset.
+// time is the window's reset. A personal plan (个人基础版) reports total and
+// used as null and only what is left, so the balance is that, with each pool
+// from the wallets as QwenWork's own client reads them; nothing left stops
+// the account, said as a spent window.
 function qwenworkUsage(openapi) {
   return async (getAuth) => {
     let signIn = 'kept'
     try {
       const a = await getAuth()
       if (a?.type !== 'oauth' || !String(a.access ?? '').trim() || (a.expires > 0 && a.expires <= Date.now())) return { error: 'QwenWork: not signed in', signIn: 'expired' }
+      const headers = { Accept: 'application/json', Authorization: `Bearer ${a.access}` }
       const res = await fetch(`${openapi}/api/v1/adapter/user/account-context?include=user,plan,quota`, {
-        headers: { Accept: 'application/json', Authorization: `Bearer ${a.access}` },
+        headers,
         signal: AbortSignal.timeout(20_000),
       })
       if (res.status === 401 || res.status === 403) return { error: 'QwenWork: the sign-in lapsed — sign in again', signIn: 'expired' }
@@ -61,13 +65,38 @@ function qwenworkUsage(openapi) {
         const used = Number.isFinite(Number(q.used)) ? Number(q.used) : total - remaining
         if (Number.isFinite(total) && total > 0 && Number.isFinite(used) && used >= 0) {
           out.windows = [{ name: 'Credits', used: Math.min(100, (100 * used) / total), display: `${num(used)} / ${num(total)} credits` }]
+        } else if (Number.isFinite(remaining)) {
+          out.balance = `${num(remaining)} credits`
+          const pools = await creditPools(openapi, headers)
+          if (pools) out.balance += ` (${pools})`
+          const exceeded = q.exceeded === true || q.is_quota_exceeded === true || q.isQuotaExceeded === true || remaining <= 0
+          if (exceeded) out.windows = [{ name: 'Credits', used: 100, display: 'no credits left' }]
         }
       }
-      if (!out.windows) out.error = 'QwenWork: the account reports no credits'
+      if (!out.windows && out.balance === undefined) out.error = 'QwenWork: the account reports no credits'
       return out
     } catch (e) {
       return { error: String(e?.message ?? e), signIn }
     }
+  }
+}
+
+// creditPools is what the wallets say is left of each pool — daily, monthly
+// and long-term credits — as "monthly 700 · long-term 140.97", or "" when
+// the wallets can't be read; the balance stands without them.
+async function creditPools(openapi, headers) {
+  try {
+    const res = await fetch(`${openapi}/api/v1/adapter/user/wallets`, { headers, signal: AbortSignal.timeout(20_000) })
+    if (!res.ok) return ''
+    const d = (await res.json())?.data ?? {}
+    const pools = []
+    for (const [key, name] of [['daily_credits', 'daily'], ['monthly_credits', 'monthly'], ['longterm_credits', 'long-term']]) {
+      const b = d[key]?.total_balance
+      if (typeof b === 'number' && Number.isFinite(b) && b > 0) pools.push(`${name} ${num(b)}`)
+    }
+    return pools.join(' · ')
+  } catch {
+    return ''
   }
 }
 
